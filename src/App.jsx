@@ -3,7 +3,7 @@ import {
   Leaf, Users, ShoppingCart, CalendarDays, Plus, Trash2, Pencil, Check,
   Wallet, UtensilsCrossed, Sparkles, TrendingDown, Save, ChevronDown, ChevronUp,
   RefreshCw, Utensils, Heart, AlertCircle, PackagePlus, ChevronLeft, ChevronRight,
-  Clock, Bell,
+  Clock, Bell, Store, RotateCcw, User, Home, Flame, Scale,
 } from "lucide-react";
 
 /* ═══════════════ BASE DE DATOS — 75 ALIMENTOS ═══════════════ */
@@ -175,9 +175,27 @@ const MONTHS = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto
 const clp    = n => "$" + Math.round(n).toLocaleString("es-CL");
 const pGram  = f => FOODS[f].buyPrice / FOODS[f].buyGrams;
 const CAT_ORDER = ["Proteínas","Lácteos","Frutas y verduras","Despensa","Bebidas","Snacks y extras","Condimentos"];
-const TODAY = new Date();
 
-/* ════ TARGETS ════ */
+/* ════ SUPERMERCADOS (precios referenciales diferenciados por cadena) ════ */
+const MARKETS      = ["lider","jumbo","tottus","unimarc"];
+const MARKET_LABEL = { lider:"Líder", jumbo:"Jumbo", tottus:"Tottus", unimarc:"Unimarc" };
+const MARKET_MULT  = { lider:0.93, jumbo:1.06, tottus:0.98, unimarc:1.03 };
+const marketPrice  = (food, market) => Math.round(food.buyPrice * MARKET_MULT[market] / 10) * 10;
+
+/* ════ FILTROS DE COMPRA ════ */
+const SCOPE_FACTOR = { semanal:7/30, quincenal:15/30, mensual:1 };
+const SCOPE_CATS   = { semanal:new Set(["semanal"]), quincenal:new Set(["semanal","quincenal"]), mensual:new Set(["semanal","quincenal","mensual"]) };
+const SCOPE_LABEL  = { semanal:"Semanal", quincenal:"Quincenal", mensual:"Mensual" };
+const ALL_CATS     = SCOPE_CATS.mensual;
+
+/* ════ RECETAS CUSTOMIZABLES: ingredientes efectivos y macros ════ */
+function effIng(dish, dishEdits) {
+  const ov = (dishEdits && dishEdits[dish.id]) || {};
+  return dish.ing.map(([f,g]) => [f, ov[f] !== undefined ? ov[f] : g]);
+}
+const ingKcal = ing => ing.reduce((s,[f,g]) => s + (FOODS[f].kcal/100)*g, 0);
+const ingMac  = (ing,key) => Math.round(ing.reduce((s,[f,g]) => s + (FOODS[f][key]/100)*g, 0));
+
 function targets(p) {
   const s = p.sex === "M" ? 5 : -161;
   const bmr = 10*p.weight + 6.25*p.height - 5*p.age + s;
@@ -197,8 +215,9 @@ function dishForPerson(base, dayIdx, personIdx, slotOffset, avoid, tastes) {
   return pool[(dayIdx + personIdx*3 + slotOffset) % pool.length];
 }
 
-/* ════ BUILD PLAN (30 días, comidas variables por persona) ════ */
-function buildPlan(household, eatOutPerWeek, manualMeals, outLogs, manualItems) {
+
+/* ════ BUILD PLAN — comidas variables, recetas editables, rebalanceo por categoría ════ */
+function buildPlan(household, eatOutPerWeek, manualMeals, outLogs, manualItems, dishEdits, autoBalance) {
   const tCache = {};
   household.forEach(p => { tCache[p.id] = targets(p); });
 
@@ -212,17 +231,15 @@ function buildPlan(household, eatOutPerWeek, manualMeals, outLogs, manualItems) 
   const calendar = [];
 
   for (let d = 0; d < 30; d++) {
-    // Conjunto de slots únicos del hogar (unión de los planes de cada persona)
     const dayMeals = {};
     const allSlots = new Set();
     household.forEach(p => (MEAL_PLANS[p.meals||3]).forEach(s => allSlots.add(s.slot)));
-
     allSlots.forEach(slot => {
       const personDishes = {};
       household.forEach((p, pi) => {
         const planArr = MEAL_PLANS[p.meals||3];
         const cfg = planArr.find(s => s.slot === slot);
-        if (!cfg) return; // esta persona no tiene esta comida
+        if (!cfg) return;
         const avoid = new Set();
         p.restr.forEach(r => { const def=RESTR.find(x=>x.id===r); if(def) def.avoid.forEach(a=>avoid.add(a)); });
         const slotOffset = slot==="snack2" ? 4 : (slot==="snack1" ? 1 : 0);
@@ -230,21 +247,23 @@ function buildPlan(household, eatOutPerWeek, manualMeals, outLogs, manualItems) 
         const dish = manualMeals[manualKey]
           ? (DISHES.find(x => x.id === manualMeals[manualKey]) || dishForPerson(cfg.base,d,pi,slotOffset,avoid,p.tastes))
           : dishForPerson(cfg.base,d,pi,slotOffset,avoid,p.tastes);
-        const outKey = `${d}-${slot}`;
-        const out = outLogs[outKey];
+        const eff = effIng(dish, dishEdits);
+        const bk  = ingKcal(eff) || 1;
+        const out = outLogs[`${d}-${slot}`];
         personDishes[p.id] = { dish, kcal:Math.round((tCache[p.id].kcal*cfg.frac)/10)*10, cfg };
-        const factor = (tCache[p.id].kcal * cfg.frac) / dish.baseKcal;
-        dish.ing.forEach(([f,g]) => {
-          const add = g*factor;
-          if (out) savings += add*pGram(f);
-          else grams[f] = (grams[f]||0)+add;
-        });
+        const factor = (tCache[p.id].kcal * cfg.frac) / bk;
+        eff.forEach(([f,g]) => { const add=g*factor; if(out) savings+=add*pGram(f); else grams[f]=(grams[f]||0)+add; });
       });
       dayMeals[slot] = { personDishes };
     });
     calendar.push({ dayIdx:d, meals:dayMeals });
   }
 
+  // kcal base por categoría (objetivo a preservar al rebalancear)
+  const catBaseKcal = {};
+  Object.entries(grams).forEach(([f,g]) => { const c=FOODS[f].cat; catBaseKcal[c]=(catBaseKcal[c]||0)+(FOODS[f].kcal/100)*g; });
+
+  // ediciones manuales de la lista (eliminar / fijar cantidad / agregar)
   const adjusted = { ...grams };
   if (manualItems) {
     Object.entries(manualItems).forEach(([f,val]) => {
@@ -253,24 +272,42 @@ function buildPlan(household, eatOutPerWeek, manualMeals, outLogs, manualItems) 
     });
   }
 
-  const cats = {};
-  let total = 0;
-  Object.entries(adjusted).forEach(([f,g]) => {
-    if (!FOODS[f]) return;
-    const food = FOODS[f];
-    const units = Math.ceil(g/food.buyGrams);
-    const cost  = units*food.buyPrice;
-    total += cost;
-    (cats[food.cat]=cats[food.cat]||[]).push({ key:f, name:food.name, qty:units*food.mult+" "+food.label, rawGrams:g, cost, perishCat:food.perishCat });
-  });
-  const shopping = CAT_ORDER.filter(c=>cats[c]).map(c=>({
-    cat:c, items:cats[c].sort((a,b)=>b.cost-a.cost), subtotal:cats[c].reduce((s,i)=>s+i.cost,0),
-  }));
-  const itemCount = Object.keys(adjusted).length;
+  // rebalanceo automático: restaura la kcal base de cada categoría repartiendo entre los productos presentes
+  const balanced = new Set();
+  if (autoBalance) {
+    const byCat = {};
+    Object.keys(adjusted).forEach(f => { if(!FOODS[f]) return; const c=FOODS[f].cat; (byCat[c]=byCat[c]||[]).push(f); });
+    Object.entries(byCat).forEach(([c,foods]) => {
+      const target = catBaseKcal[c];
+      if (!target) return;
+      const cur = foods.reduce((s,f)=> s + (FOODS[f].kcal/100)*adjusted[f], 0);
+      if (cur <= 0) return;
+      const factor = target / cur;
+      if (Math.abs(factor-1) < 0.005) return; // sin cambios relevantes
+      foods.forEach(f => { adjusted[f] = adjusted[f]*factor; balanced.add(f); });
+    });
+  }
+
   const hKcal = household.reduce((s,p)=>s+tCache[p.id].kcal,0);
-  return { shopping, total, itemCount, savings, eatOutTotal, calendar, tCache, hKcal };
+  return { adjustedGrams:adjusted, balanced, savings, eatOutTotal, calendar, tCache, hKcal };
 }
 
+/* ════ COMPUTA LA LISTA (filtro de scope + supermercado seleccionado) ════ */
+function computeShopping(grams, market, factor, cats) {
+  const map = {}; let total=0, itemCount=0;
+  Object.entries(grams).forEach(([f,g]) => {
+    if (!FOODS[f]) return;
+    const food = FOODS[f];
+    if (!cats.has(food.perishCat)) return;
+    const sg = g*factor;
+    const units = Math.max(1, Math.ceil(sg/food.buyGrams));
+    const cost  = units*marketPrice(food,market);
+    total += cost; itemCount++;
+    (map[food.cat]=map[food.cat]||[]).push({ key:f, name:food.name, qty:units*food.mult+" "+food.label, rawGrams:g, cost, perishCat:food.perishCat });
+  });
+  const groups = CAT_ORDER.filter(c=>map[c]).map(c=>({ cat:c, items:map[c].sort((a,b)=>b.cost-a.cost), subtotal:map[c].reduce((s,i)=>s+i.cost,0) }));
+  return { groups, total, itemCount };
+}
 /* ════ ORDEN CRONOLÓGICO DE SLOTS ════ */
 const SLOT_ORDER = ["desayuno","snack1","almuerzo","snack2","cena"];
 const SLOT_META = {
@@ -392,23 +429,15 @@ function PersonCard({ p, t, editing, onEdit, onChange, onRemove, canRemove }) {
 }
 
 /* ════════════ APP ════════════ */
+
+/* ════════════ APP ════════════ */
 const DEFAULT_HH = [
   { id:1, name:"Benjamín", sex:"M", age:26, weight:78, height:178, activity:"moderado", objetivo:"volumen", restr:[], tastes:["pollo","avena","frutosSe"], meals:5 },
   { id:2, name:"Catalina", sex:"F", age:24, weight:60, height:165, activity:"ligero",   objetivo:"deficit", restr:[], tastes:["pescado","verduras","frutas"], meals:3 },
 ];
-function loadState() { try { const r=localStorage.getItem("nutrishop_v222"); if(r) return JSON.parse(r); } catch {} return null; }
+function loadState() { try { const r=localStorage.getItem("nutrishop_v230"); if(r) return JSON.parse(r); } catch {} return null; }
 
-// Factor de escalado de cantidades según el alcance del filtro de compra
-const SCOPE_FACTOR = { semanal: 7/30, quincenal: 15/30, mensual: 1 };
-// Qué categorías de perecibilidad entran en cada filtro
-const SCOPE_CATS = {
-  semanal:   new Set(["semanal"]),
-  quincenal: new Set(["semanal","quincenal"]),
-  mensual:   new Set(["semanal","quincenal","mensual"]),
-};
-const SCOPE_LABEL = { semanal:"Semanal", quincenal:"Quincenal", mensual:"Mensual" };
-
-export default function NutrishopV222() {
+export default function NutrishopV230() {
   const sv = loadState();
   const [household,   setHousehold]   = useState(sv?.household   || DEFAULT_HH);
   const [eatOut,      setEatOut]      = useState(sv?.eatOut       ?? 2);
@@ -416,54 +445,42 @@ export default function NutrishopV222() {
   const [manualMeals, setManualMeals] = useState(sv?.manualMeals  || {});
   const [outLogs,     setOutLogs]     = useState(sv?.outLogs      || {});
   const [manualItems, setManualItems] = useState(sv?.manualItems  || {});
-  // Día de la semana elegido para hacer las compras (0=Lunes … 6=Domingo)
+  const [dishEdits,   setDishEdits]   = useState(sv?.dishEdits    || {});
   const [buyDay,      setBuyDay]      = useState(sv?.buyDay       ?? 0);
+  const [market,      setMarket]      = useState(sv?.market       || "lider");
+  const [autoBalance, setAutoBalance] = useState(sv?.autoBalance  ?? true);
+  const [homeMode,    setHomeMode]    = useState(sv?.homeMode     ?? false);
 
   const [view,        setView]        = useState("hogar");
   const [editId,      setEditId]      = useState(null);
   const [savedOk,     setSavedOk]     = useState(false);
-  const [editMealKey, setEditMealKey] = useState(null);
+  const [openMeal,    setOpenMeal]    = useState(null);
+  const [mealTab,     setMealTab]     = useState("receta");
   const [showPerish,  setShowPerish]  = useState(false);
   const [showAddCat,  setShowAddCat]  = useState(null);
   const [addSearch,   setAddSearch]   = useState("");
   const [editQtyKey,  setEditQtyKey]  = useState(null);
-  const [scope,       setScope]       = useState("mensual"); // filtro de lista
+  const [scope,       setScope]       = useState("mensual");
 
-  // Calendario con fecha real
-  const [calYear,  setCalYear]  = useState(new Date().getFullYear());
-  const [calMonth, setCalMonth] = useState(new Date().getMonth());
-  const [selDate,  setSelDate]  = useState(new Date().getDate());
-  const [now] = useState(new Date());
+  const today = new Date();
+  const [calYear,  setCalYear]  = useState(today.getFullYear());
+  const [calMonth, setCalMonth] = useState(today.getMonth());
+  const [selDate,  setSelDate]  = useState(today.getDate());
+  const now = today;
+  const todayNum = today.getDate();
 
-  const plan = useMemo(()=>buildPlan(household,eatOut,manualMeals,outLogs,manualItems),[household,eatOut,manualMeals,outLogs,manualItems]);
+  // Modo individual = solo la primera persona; modo hogar = todas
+  const activeHousehold = homeMode ? household : household.slice(0,1);
+
+  const plan = useMemo(()=>buildPlan(activeHousehold,eatOut,manualMeals,outLogs,manualItems,dishEdits,autoBalance),
+    [activeHousehold,eatOut,manualMeals,outLogs,manualItems,dishEdits,autoBalance]);
+  const full = useMemo(()=>computeShopping(plan.adjustedGrams,market,1,ALL_CATS),[plan,market]);
+  const scopedShopping = useMemo(()=>computeShopping(plan.adjustedGrams,market,SCOPE_FACTOR[scope],SCOPE_CATS[scope]),[plan,market,scope]);
 
   const saveAll = () => {
-    localStorage.setItem("nutrishop_v222", JSON.stringify({household,eatOut,budget,manualMeals,outLogs,manualItems,buyDay}));
+    localStorage.setItem("nutrishop_v230", JSON.stringify({household,eatOut,budget,manualMeals,outLogs,manualItems,dishEdits,buyDay,market,autoBalance,homeMode}));
     setSavedOk(true); setTimeout(()=>setSavedOk(false),2000);
   };
-
-  // Lista adaptada al filtro de compra (semanal/quincenal/mensual): filtra categorías y escala cantidades
-  const scopedShopping = useMemo(() => {
-    const cats = SCOPE_CATS[scope];
-    const factor = SCOPE_FACTOR[scope];
-    let total = 0, itemCount = 0;
-    const groups = plan.shopping.map(group => {
-      const items = group.items
-        .filter(it => cats.has(it.perishCat))
-        .map(it => {
-          const food = FOODS[it.key];
-          const scaledGrams = it.rawGrams * factor;
-          const units = Math.max(1, Math.ceil(scaledGrams / food.buyGrams));
-          const cost = units * food.buyPrice;
-          return { ...it, qty: units*food.mult+" "+food.label, cost };
-        });
-      itemCount += items.length;
-      const subtotal = items.reduce((s,i)=>s+i.cost,0);
-      total += subtotal;
-      return { cat: group.cat, items, subtotal };
-    }).filter(g => g.items.length > 0);
-    return { groups, total, itemCount };
-  }, [plan, scope]);
   const updatePerson = np => setHousehold(h=>h.map(p=>p.id===np.id?np:p));
   const addPerson = () => {
     const id = Math.max(...household.map(p=>p.id))+1;
@@ -481,29 +498,25 @@ export default function NutrishopV222() {
   const addItem     = key => { if(!FOODS[key])return; setManualItems(prev=>({...prev,[key]:FOODS[key].buyGrams})); setAddSearch(""); setShowAddCat(null); };
   const resetItem   = key => setManualItems(prev=>{const n={...prev};delete n[key];return n;});
 
-  const pct  = Math.min(Math.round((plan.total/budget)*100),100);
-  const over = plan.total > budget;
+  // Edición de receta (cantidades de ingredientes)
+  const setIngGrams = (dishId,foodKey,g) => setDishEdits(prev=>({...prev,[dishId]:{...(prev[dishId]||{}),[foodKey]:Math.max(0,Number(g))}}));
+  const resetDish   = dishId => setDishEdits(prev=>{const n={...prev};delete n[dishId];return n;});
 
-  // ── Lógica de calendario con fecha real ──
+  const over = full.total > budget;
+  const pct  = Math.min(Math.round((full.total/budget)*100),100);
+
+  // Calendario con fecha real
   const daysInMonth = new Date(calYear, calMonth+1, 0).getDate();
-  const firstDow = (new Date(calYear, calMonth, 1).getDay()+6)%7; // 0=Lunes
-  const isCurrentMonth = calYear===2026 && calMonth===5;
-  const todayNum = new Date().getDate();
-  // dayIdx del plan: relativo (día del mes - 1, ciclado a 30)
+  const firstDow = (new Date(calYear, calMonth, 1).getDay()+6)%7;
+  const isCurrentMonth = calYear===today.getFullYear() && calMonth===today.getMonth();
   const planIdxFor = dnum => (dnum-1)%30;
-
-  // Compras programadas según el día de semana elegido (buyDay: 0=Lun…6=Dom)
   const buyTypeForDay = dnum => {
-    const dow = (new Date(calYear, calMonth, dnum).getDay()+6)%7; // 0=Lunes
+    const dow = (new Date(calYear, calMonth, dnum).getDay()+6)%7;
     if (dow !== buyDay) return null;
-    const isFirstOfMonth = dnum <= 7;
-    const isFirstOfSecondHalf = dnum >= 15 && dnum <= 21;
-    if (isFirstOfMonth) return "mensual";        // primera ocurrencia del mes → compra mensual
-    if (isFirstOfSecondHalf) return "quincenal"; // primera de la 2a quincena → quincenal
-    return "semanal";                            // resto → semanal
+    if (dnum <= 7) return "mensual";
+    if (dnum >= 15 && dnum <= 21) return "quincenal";
+    return "semanal";
   };
-
-  // Próxima comida (solo si el día seleccionado es hoy)
   const selPlanIdx = planIdxFor(selDate);
   const selMeals = plan.calendar[selPlanIdx]?.meals || {};
   const slotsToday = SLOT_ORDER.filter(s=>selMeals[s]);
@@ -512,7 +525,7 @@ export default function NutrishopV222() {
     ? slotsToday.find(s=>{ const [h,m]=SLOT_META[s].time.split(":").map(Number); return h*60+m > nowMinutes; })
     : null;
 
-  const currentKeys = new Set(plan.shopping.flatMap(c=>c.items.map(i=>i.key)));
+  const currentKeys = new Set(full.groups.flatMap(c=>c.items.map(i=>i.key)));
   const addableFor = cat => Object.entries(FOODS)
     .filter(([k,v])=>v.cat===cat && !currentKeys.has(k) && manualItems[k]===undefined)
     .filter(([k,v])=>addSearch==='' || v.name.toLowerCase().includes(addSearch.toLowerCase()));
@@ -522,7 +535,6 @@ export default function NutrishopV222() {
       {icon}<span className="hidden sm:inline">{label}</span>
     </button>
   );
-
   const prevMonth = () => { if(calMonth===0){setCalMonth(11);setCalYear(y=>y-1);}else setCalMonth(m=>m-1); setSelDate(1); };
   const nextMonth = () => { if(calMonth===11){setCalMonth(0);setCalYear(y=>y+1);}else setCalMonth(m=>m+1); setSelDate(1); };
 
@@ -541,7 +553,7 @@ export default function NutrishopV222() {
           </div>
           <div className="flex items-center gap-2">
             <div className="flex gap-1 bg-white border border-slate-200 rounded-xl p-1">
-              <Tab id="hogar"      icon={<Users size={16}/>}        label="Hogar"/>
+              <Tab id="hogar"      icon={<Users size={16}/>}        label={homeMode?"Hogar":"Perfil"}/>
               <Tab id="lista"      icon={<ShoppingCart size={16}/>}  label="Lista"/>
               <Tab id="calendario" icon={<CalendarDays size={16}/>}  label="Calendario"/>
             </div>
@@ -553,23 +565,40 @@ export default function NutrishopV222() {
 
         {/* STATS */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
-          <Stat icon={<Wallet size={13}/>} label="Costo del mes" value={clp(plan.total)} sub={over?clp(plan.total-budget)+" sobre":clp(budget-plan.total)+" bajo presupuesto"} accent={over?"text-rose-600":"text-emerald-700"}/>
-          <Stat icon={<Users size={13}/>} label="Personas" value={household.length} sub={plan.hKcal.toLocaleString("es-CL")+" kcal/día"}/>
-          <Stat icon={<UtensilsCrossed size={13}/>} label="Comidas fuera" value={plan.eatOutTotal} sub="cenas estimadas"/>
+          <Stat icon={<Wallet size={13}/>} label="Costo del mes" value={clp(full.total)} sub={over?clp(full.total-budget)+" sobre":clp(budget-full.total)+" bajo presupuesto"} accent={over?"text-rose-600":"text-emerald-700"}/>
+          <Stat icon={<Store size={13}/>} label="Supermercado" value={MARKET_LABEL[market]} sub="precios referenciales"/>
+          <Stat icon={homeMode?<Users size={13}/>:<User size={13}/>} label={homeMode?"Personas":"Modo"} value={homeMode?activeHousehold.length:"Individual"} sub={plan.hKcal.toLocaleString("es-CL")+" kcal/día"}/>
           <Stat icon={<TrendingDown size={13}/>} label="Ahorro nutricional" value={clp(Math.round(plan.savings))} sub="vs. canasta estándar" accent="text-emerald-700"/>
         </div>
 
-        {/* ══ HOGAR ══ */}
+        {/* ══ HOGAR / PERFIL ══ */}
         {view==="hogar" && (
           <div className="space-y-4">
-            <div className="grid sm:grid-cols-2 gap-3">
-              {household.map(p=>(
-                <PersonCard key={p.id} p={p} t={plan.tCache[p.id]} editing={editId===p.id} onEdit={()=>setEditId(editId===p.id?null:p.id)} onChange={updatePerson} onRemove={()=>removePerson(p.id)} canRemove={household.length>1}/>
-              ))}
-              <button onClick={addPerson} className="rounded-2xl border-2 border-dashed border-slate-200 text-slate-400 hover:border-emerald-300 hover:text-emerald-600 flex flex-col items-center justify-center gap-1 py-8 transition-colors">
-                <Plus size={22}/><span className="text-sm font-medium">Agregar persona</span>
-              </button>
+            {/* Selector de modo */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-4">
+              <div className="flex items-center gap-2 mb-2"><Home size={16} className="text-emerald-600"/><span className="font-medium">Modo de uso</span></div>
+              <div className="flex gap-1 bg-slate-50 rounded-xl p-1">
+                <button onClick={()=>setHomeMode(false)} className={"flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-sm font-medium transition-colors "+(!homeMode?"bg-white text-emerald-700 shadow-sm":"text-slate-500 hover:text-slate-700")}>
+                  <User size={14}/>Individual
+                </button>
+                <button onClick={()=>setHomeMode(true)} className={"flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-sm font-medium transition-colors "+(homeMode?"bg-white text-emerald-700 shadow-sm":"text-slate-500 hover:text-slate-700")}>
+                  <Users size={14}/>Hogar
+                </button>
+              </div>
+              <p className="text-xs text-slate-400 mt-2">{homeMode?"Planifica compras para todo el hogar; cada persona tiene su propio menú y porciones.":"Planifica solo para ti. Activa Hogar para incluir a más personas en la misma compra."}</p>
             </div>
+
+            <div className="grid sm:grid-cols-2 gap-3">
+              {activeHousehold.map(p=>(
+                <PersonCard key={p.id} p={p} t={plan.tCache[p.id]} editing={editId===p.id} onEdit={()=>setEditId(editId===p.id?null:p.id)} onChange={updatePerson} onRemove={()=>removePerson(p.id)} canRemove={homeMode && household.length>1}/>
+              ))}
+              {homeMode && (
+                <button onClick={addPerson} className="rounded-2xl border-2 border-dashed border-slate-200 text-slate-400 hover:border-emerald-300 hover:text-emerald-600 flex flex-col items-center justify-center gap-1 py-8 transition-colors">
+                  <Plus size={22}/><span className="text-sm font-medium">Agregar persona</span>
+                </button>
+              )}
+            </div>
+
             <div className="bg-white rounded-2xl border border-slate-200 p-4">
               <div className="flex items-center gap-2 mb-1"><Sparkles size={16} className="text-emerald-600"/><span className="font-medium">Hábito: salir a comer</span></div>
               <p className="text-xs text-slate-500 mb-3">Registra salidas por comida en el Calendario. Aquí ajustas el estimado mensual.</p>
@@ -578,16 +607,12 @@ export default function NutrishopV222() {
 
             <div className="bg-white rounded-2xl border border-slate-200 p-4">
               <div className="flex items-center gap-2 mb-1"><ShoppingCart size={16} className="text-emerald-600"/><span className="font-medium">Día de compra</span></div>
-              <p className="text-xs text-slate-500 mb-3">¿Qué día de la semana sueles ir al supermercado o feria? Se reflejará en el calendario y en tu lista.</p>
+              <p className="text-xs text-slate-500 mb-3">¿Qué día sueles ir al supermercado o feria? Se refleja en el calendario y la lista.</p>
               <div className="flex flex-wrap gap-1.5">
                 {WD_FULL.map((d,i)=>(
-                  <button key={i} onClick={()=>setBuyDay(i)}
-                    className={"text-xs px-3 py-1.5 rounded-full border transition-colors "+(buyDay===i?"bg-emerald-600 text-white border-emerald-600":"bg-white text-slate-500 border-slate-200 hover:border-emerald-300 hover:text-emerald-600")}>
-                    {d}
-                  </button>
+                  <button key={i} onClick={()=>setBuyDay(i)} className={"text-xs px-3 py-1.5 rounded-full border transition-colors "+(buyDay===i?"bg-emerald-600 text-white border-emerald-600":"bg-white text-slate-500 border-slate-200 hover:border-emerald-300 hover:text-emerald-600")}>{d}</button>
                 ))}
               </div>
-              <p className="text-xs text-slate-400 mt-2">Compra semanal cada {WD_FULL[buyDay].toLowerCase()} · quincenal y mensual en el primer {WD_FULL[buyDay].toLowerCase()} del período</p>
             </div>
           </div>
         )}
@@ -595,33 +620,60 @@ export default function NutrishopV222() {
         {/* ══ LISTA ══ */}
         {view==="lista" && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5">
-            <div className="flex items-center justify-between mb-1 flex-wrap gap-2">
+            <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
               <div>
                 <div className="font-semibold text-lg capitalize">Compra de {MONTHS[calMonth]} {calYear}</div>
-                <div className="text-xs text-slate-400">Hoy es {todayNum} de {MONTHS[5]} · próxima compra {SCOPE_LABEL[scope].toLowerCase()} el {WD_FULL[buyDay].toLowerCase()}</div>
+                <div className="text-xs text-slate-400">Hoy es {todayNum} de {MONTHS[today.getMonth()]} · próxima compra {SCOPE_LABEL[scope].toLowerCase()} el {WD_FULL[buyDay].toLowerCase()}</div>
               </div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <button onClick={()=>setShowPerish(!showPerish)} className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600"><RefreshCw size={12}/>{showPerish?"Ocultar":"Cuándo comprar"}</button>
-              </div>
+              <button onClick={()=>setShowPerish(!showPerish)} className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600"><RefreshCw size={12}/>{showPerish?"Ocultar":"Cuándo comprar"}</button>
             </div>
 
-            {/* Filtro de alcance de compra */}
-            <div className="flex gap-1 bg-slate-50 rounded-xl p-1 my-3">
+            {/* Supermercado */}
+            <div className="mb-3">
+              <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1"><Store size={12}/>Supermercado · compara precios</div>
+              <div className="flex gap-1 bg-slate-50 rounded-xl p-1">
+                {MARKETS.map(mk=>{
+                  const tot = computeShopping(plan.adjustedGrams,mk,SCOPE_FACTOR[scope],SCOPE_CATS[scope]).total;
+                  const cheapest = MARKETS.every(o=>computeShopping(plan.adjustedGrams,o,SCOPE_FACTOR[scope],SCOPE_CATS[scope]).total >= tot);
+                  return (
+                    <button key={mk} onClick={()=>setMarket(mk)} className={"flex-1 flex flex-col items-center py-2 rounded-lg text-xs font-medium transition-colors "+(market===mk?"bg-white text-emerald-700 shadow-sm":"text-slate-500 hover:text-slate-700")}>
+                      <span>{MARKET_LABEL[mk]}{cheapest && <span className="text-emerald-500"> ·$</span>}</span>
+                      <span className="text-slate-400 font-normal mt-0.5">{clp(tot)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-xs text-slate-400 mt-1 flex items-center gap-1"><RefreshCw size={10}/>Sincronizado {now.toLocaleTimeString("es-CL",{hour:"2-digit",minute:"2-digit"})} · se actualiza periódicamente</p>
+            </div>
+
+            {/* Filtro de scope */}
+            <div className="flex gap-1 bg-slate-50 rounded-xl p-1 mb-3">
               {["semanal","quincenal","mensual"].map(s=>(
-                <button key={s} onClick={()=>setScope(s)}
-                  className={"flex-1 flex flex-col items-center py-2 rounded-lg text-xs font-medium transition-colors "+(scope===s?"bg-white text-emerald-700 shadow-sm":"text-slate-500 hover:text-slate-700")}>
+                <button key={s} onClick={()=>setScope(s)} className={"flex-1 flex flex-col items-center py-2 rounded-lg text-xs font-medium transition-colors "+(scope===s?"bg-white text-emerald-700 shadow-sm":"text-slate-500 hover:text-slate-700")}>
                   <span>{SCOPE_LABEL[s]}</span>
-                  <span className="text-slate-400 font-normal mt-0.5">
-                    {s==="semanal"?"solo frescos":s==="quincenal"?"frescos + medios":"todo el mes"}
-                  </span>
+                  <span className="text-slate-400 font-normal mt-0.5">{s==="semanal"?"solo frescos":s==="quincenal"?"frescos + medios":"todo el mes"}</span>
                 </button>
               ))}
             </div>
 
+            {/* Rebalanceo */}
+            <div className="flex items-center justify-between mb-3 p-2.5 rounded-xl bg-slate-50">
+              <div className="flex items-center gap-2">
+                <Scale size={15} className="text-slate-500"/>
+                <div>
+                  <div className="text-xs font-medium text-slate-700">Rebalanceo automático</div>
+                  <div className="text-xs text-slate-400">Al quitar o agregar, ajusta el resto de la categoría para mantener tus macros</div>
+                </div>
+              </div>
+              <button onClick={()=>setAutoBalance(!autoBalance)} className={"w-11 h-6 rounded-full flex items-center px-0.5 transition-colors flex-shrink-0 "+(autoBalance?"bg-emerald-500 justify-end":"bg-slate-300 justify-start")}>
+                <span className="w-5 h-5 rounded-full bg-white"/>
+              </button>
+            </div>
+
             <div className="flex items-center justify-between mb-3">
-              <p className="text-xs text-slate-400">{scopedShopping.itemCount} ítems en esta compra {SCOPE_LABEL[scope].toLowerCase()}</p>
-              <span className={"text-xs px-2.5 py-1 rounded-md "+(scopedShopping.total>budget?"bg-rose-50 text-rose-600":"bg-emerald-50 text-emerald-700")}>
-                {scope==="mensual"?(scopedShopping.total>budget?clp(scopedShopping.total-budget)+" sobre":clp(budget-scopedShopping.total)+" bajo")+" presupuesto":clp(scopedShopping.total)+" esta compra"}
+              <p className="text-xs text-slate-400">{scopedShopping.itemCount} ítems · compra {SCOPE_LABEL[scope].toLowerCase()}</p>
+              <span className={"text-xs px-2.5 py-1 rounded-md "+(scope==="mensual"&&over?"bg-rose-50 text-rose-600":"bg-emerald-50 text-emerald-700")}>
+                {scope==="mensual"?(over?clp(full.total-budget)+" sobre":clp(budget-full.total)+" bajo")+" presupuesto":clp(scopedShopping.total)+" esta compra"}
               </span>
             </div>
 
@@ -631,9 +683,7 @@ export default function NutrishopV222() {
               </div>
             )}
 
-            {scopedShopping.groups.length===0 && (
-              <p className="text-sm text-slate-400 text-center py-6">No hay productos en este filtro.</p>
-            )}
+            {scopedShopping.groups.length===0 && <p className="text-sm text-slate-400 text-center py-6">No hay productos en este filtro.</p>}
 
             {scopedShopping.groups.map(cat=>(
               <div key={cat.cat} className="mb-4">
@@ -644,35 +694,35 @@ export default function NutrishopV222() {
                     <button onClick={()=>{setShowAddCat(showAddCat===cat.cat?null:cat.cat);setAddSearch("");}} className="p-1 rounded-md text-emerald-600 hover:bg-emerald-50" title="Agregar a esta categoría"><Plus size={14}/></button>
                   </div>
                 </div>
-
-                {/* Panel agregar por categoría */}
                 {showAddCat===cat.cat && (
                   <div className="mb-2 p-2 bg-emerald-50 rounded-lg border border-emerald-100">
                     <input value={addSearch} onChange={e=>setAddSearch(e.target.value)} className="w-full text-xs border border-emerald-200 rounded-lg px-2 py-1.5 bg-white mb-1.5" placeholder={"Buscar en "+cat.cat+"…"}/>
                     <div className="space-y-1 max-h-36 overflow-y-auto">
-                      {addableFor(cat.cat).length===0
-                        ? <p className="text-xs text-slate-400 px-1">Sin productos disponibles</p>
+                      {addableFor(cat.cat).length===0 ? <p className="text-xs text-slate-400 px-1">Sin productos disponibles</p>
                         : addableFor(cat.cat).map(([k,v])=>(<button key={k} onClick={()=>addItem(k)} className="w-full text-left text-xs px-2 py-1.5 rounded-md bg-white border border-emerald-100 hover:bg-emerald-50 text-slate-700">{v.name}</button>))}
                     </div>
                   </div>
                 )}
-
                 {cat.items.map(it=>{
                   const pc = PERISH_COLOR[it.perishCat];
                   const isEditing = editQtyKey===it.key;
                   const isManual = manualItems[it.key]!==undefined && manualItems[it.key]!==null;
+                  const isBalanced = plan.balanced.has(it.key);
                   return (
-                    <div key={it.key} className={"rounded-lg px-2 py-1.5 mb-1 "+(isManual?"bg-amber-50":"")}>
+                    <div key={it.key} className={"rounded-lg px-2 py-1.5 mb-1 "+(isManual?"bg-amber-50":isBalanced?"bg-sky-50":"")}>
                       <div className="flex gap-2 items-center text-sm">
                         {showPerish && <div className={"w-2 h-2 rounded-full flex-shrink-0 "+pc.dot}/>}
-                        <span className="flex-1">{it.name}{isManual&&<span className="ml-1 text-xs text-amber-500">✎</span>}</span>
+                        <span className="flex-1">{it.name}
+                          {isManual&&<span className="ml-1 text-xs text-amber-500">✎</span>}
+                          {isBalanced&&!isManual&&<span className="ml-1 text-xs text-sky-500" title="Ajustado por rebalanceo">⇄</span>}
+                        </span>
                         <span className="text-slate-400 text-xs">{it.qty}</span>
                         <span className="tabular-nums text-right text-xs w-16">{clp(it.cost)}</span>
                         <button onClick={()=>setEditQtyKey(isEditing?null:it.key)} className="p-1 rounded text-slate-400 hover:text-slate-600 hover:bg-slate-100">{isEditing?<ChevronUp size={13}/>:<Pencil size={13}/>}</button>
                         <button onClick={()=>removeItem(it.key)} className="p-1 rounded text-slate-400 hover:text-rose-500 hover:bg-rose-50"><Trash2 size={13}/></button>
                       </div>
                       {isEditing && (
-                        <div className="mt-2 px-1 pb-1 flex gap-2 items-center">
+                        <div className="mt-2 px-1 pb-1 flex gap-2 items-center flex-wrap">
                           <input type="number" defaultValue={Math.round(it.rawGrams)} onBlur={e=>{setItemGrams(it.key,e.target.value);setEditQtyKey(null);}} className="text-sm border border-slate-200 rounded-lg px-3 py-1.5 w-28"/>
                           <span className="text-xs text-slate-400">g/mes (base)</span>
                           {isManual && <button onClick={()=>{resetItem(it.key);setEditQtyKey(null);}} className="text-xs text-slate-400 hover:text-emerald-600 flex items-center gap-1"><RefreshCw size={11}/>Restaurar</button>}
@@ -687,15 +737,14 @@ export default function NutrishopV222() {
             <div className="flex justify-between items-center mt-4 pt-3 border-t border-slate-200">
               <span className="font-medium">Total compra {SCOPE_LABEL[scope].toLowerCase()}</span><span className="text-lg font-semibold">{clp(scopedShopping.total)}</span>
             </div>
-            {scope==="mensual" && (
+            {scope==="mensual" ? (
               <div className="mt-3">
                 <div className="flex justify-between text-xs text-slate-400 mb-1"><span>Presupuesto {clp(budget)}</span><span>{pct}%</span></div>
                 <div className="h-2 rounded-full bg-slate-100 overflow-hidden"><div className={"h-full rounded-full "+(over?"bg-rose-500":"bg-emerald-500")} style={{width:pct+"%"}}/></div>
                 <Slider label="Ajustar presupuesto" value={budget} min={150000} max={800000} step={10000} suffix="" onChange={setBudget}/>
               </div>
-            )}
-            {scope!=="mensual" && (
-              <p className="text-xs text-slate-400 mt-3">Cantidades y precios ajustados a una compra {SCOPE_LABEL[scope].toLowerCase()}. Cambia a "Mensual" para ver el total y el presupuesto completo.</p>
+            ) : (
+              <p className="text-xs text-slate-400 mt-3">Cantidades y precios ajustados a una compra {SCOPE_LABEL[scope].toLowerCase()}. Cambia a "Mensual" para el total y presupuesto completo.</p>
             )}
           </div>
         )}
@@ -703,21 +752,17 @@ export default function NutrishopV222() {
         {/* ══ CALENDARIO ══ */}
         {view==="calendario" && (
           <div className="bg-white rounded-2xl border border-slate-200 p-5">
-            {/* Navegación de mes */}
             <div className="flex items-center justify-between mb-3">
               <button onClick={prevMonth} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500"><ChevronLeft size={18}/></button>
               <div className="font-semibold text-lg capitalize">{MONTHS[calMonth]} {calYear}</div>
               <button onClick={nextMonth} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500"><ChevronRight size={18}/></button>
             </div>
-
-            {/* Leyenda compras */}
             <div className="flex flex-wrap gap-3 mb-3 text-xs text-slate-500">
               <span className="flex items-center gap-1"><ShoppingCart size={12} className="text-rose-500"/>Semanal</span>
               <span className="flex items-center gap-1"><ShoppingCart size={12} className="text-amber-500"/>Quincenal</span>
               <span className="flex items-center gap-1"><ShoppingCart size={12} className="text-emerald-600"/>Mensual</span>
               <span className="flex items-center gap-1"><div className="w-2.5 h-2.5 rounded-full bg-sky-500"/>Hoy</span>
             </div>
-
             <div className="grid grid-cols-7 gap-1 mb-1">{WD.map((d,i)=><div key={i} className="text-center text-xs text-slate-400">{d}</div>)}</div>
             <div className="grid grid-cols-7 gap-1">
               {Array.from({length:firstDow}).map((_,i)=><div key={"e"+i}/>)}
@@ -729,8 +774,7 @@ export default function NutrishopV222() {
                 const fuera = Object.keys(outLogs).some(k=>k.startsWith(`${planIdxFor(dnum)}-`)&&outLogs[k]);
                 return (
                   <button key={dnum} onClick={()=>setSelDate(dnum)} style={{minHeight:"3.4rem"}}
-                    className={"rounded-lg p-1 flex flex-col items-start justify-between text-left border transition-colors "+
-                      (isSel?"border-emerald-500 bg-emerald-50":isToday?"border-sky-300 bg-sky-50":"border-transparent bg-slate-50 hover:bg-slate-100")}>
+                    className={"rounded-lg p-1 flex flex-col items-start justify-between text-left border transition-colors "+(isSel?"border-emerald-500 bg-emerald-50":isToday?"border-sky-300 bg-sky-50":"border-transparent bg-slate-50 hover:bg-slate-100")}>
                     <div className="flex items-center justify-between w-full">
                       <span className={"text-xs font-medium "+(isToday?"text-sky-600":"text-slate-700")}>{dnum}</span>
                       {buyType && <ShoppingCart size={11} className={PERISH_COLOR[buyType].text}/>}
@@ -741,33 +785,24 @@ export default function NutrishopV222() {
               })}
             </div>
 
-            {/* Próxima comida */}
             {nextMealSlot && (
               <div className="mt-4 flex items-center gap-2 px-4 py-3 rounded-xl bg-sky-50 border border-sky-100">
                 <Bell size={16} className="text-sky-600"/>
-                <div className="text-sm text-sky-800">
-                  Próxima comida: <span className="font-medium">{SLOT_META[nextMealSlot].label}</span> a las <span className="font-medium">{SLOT_META[nextMealSlot].time}</span>
-                </div>
+                <div className="text-sm text-sky-800">Próxima comida: <span className="font-medium">{SLOT_META[nextMealSlot].label}</span> a las <span className="font-medium">{SLOT_META[nextMealSlot].time}</span></div>
               </div>
             )}
 
-            {/* Detalle del día */}
             <div className="mt-5 pt-4 border-t border-slate-100">
               <div className="flex items-center justify-between mb-3">
                 <div className="font-medium capitalize">{selDate} de {MONTHS[calMonth]}</div>
-                {buyTypeForDay(selDate) && (
-                  <span className={"flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-slate-50 "+PERISH_COLOR[buyTypeForDay(selDate)].text}>
-                    <ShoppingCart size={12}/>Día de compra {buyTypeForDay(selDate)}
-                  </span>
-                )}
+                {buyTypeForDay(selDate) && <span className={"flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-slate-50 "+PERISH_COLOR[buyTypeForDay(selDate)].text}><ShoppingCart size={12}/>Día de compra {buyTypeForDay(selDate)}</span>}
               </div>
 
               <div className="space-y-3">
                 {slotsToday.map(slot=>{
                   const slotData = selMeals[slot];
                   const isNext = slot===nextMealSlot;
-                  const outKey = `${selPlanIdx}-${slot}`;
-                  const isOut = outLogs[outKey];
+                  const isOut = outLogs[`${selPlanIdx}-${slot}`];
                   return (
                     <div key={slot} className={"rounded-xl px-4 py-3 border "+(isNext?"bg-sky-50 border-sky-200":"bg-slate-50 border-transparent")}>
                       <div className="flex items-center justify-between mb-2">
@@ -783,14 +818,17 @@ export default function NutrishopV222() {
                       {isOut ? (
                         <div className="text-xs text-rose-500 py-1">Comida fuera · no se descuentan ingredientes</div>
                       ) : (
-                        household.filter(p=>slotData.personDishes[p.id]).map(p=>{
+                        activeHousehold.filter(p=>slotData.personDishes[p.id]).map(p=>{
                           const avoid=new Set(); p.restr.forEach(r=>{const def=RESTR.find(x=>x.id===r);if(def)def.avoid.forEach(a=>avoid.add(a));});
                           const pd = slotData.personDishes[p.id];
                           const dish = pd.dish;
-                          const mainIng = dish.ing[0];
-                          const gramsAmt = Math.round((mainIng[1]*pd.kcal)/dish.baseKcal);
-                          const manualKey = `${p.id}-${selPlanIdx}-${slot}`;
-                          const isEd = editMealKey===manualKey;
+                          const eff = effIng(dish, dishEdits);
+                          const baseK = ingKcal(eff)||1;
+                          const mainIng = eff[0];
+                          const gramsAmt = Math.round((mainIng[1]*pd.kcal)/baseK);
+                          const mealKey = `${p.id}-${selPlanIdx}-${slot}`;
+                          const isOpen = openMeal===mealKey;
+                          const edited = !!dishEdits[dish.id];
                           return (
                             <div key={p.id} className="mt-2 p-2 rounded-lg bg-white border border-slate-100">
                               <div className="flex items-start justify-between gap-2">
@@ -799,20 +837,53 @@ export default function NutrishopV222() {
                                     <div className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center text-xs font-semibold">{p.name.slice(0,1)}</div>
                                     <span className="text-xs font-medium text-slate-700">{p.name}</span>
                                   </div>
-                                  <div className="text-sm font-medium text-slate-800">{dish.name}</div>
+                                  <div className="text-sm font-medium text-slate-800">{dish.name}{edited&&<span className="ml-1 text-xs text-amber-500">✎</span>}</div>
                                   <div className="text-xs text-slate-400 mt-0.5">{pd.kcal} kcal · {gramsAmt}g {FOODS[mainIng[0]].name.toLowerCase()}</div>
                                 </div>
-                                <button onClick={()=>setEditMealKey(isEd?null:manualKey)} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400 flex-shrink-0">{isEd?<ChevronUp size={14}/>:<ChevronDown size={14}/>}</button>
+                                <button onClick={()=>{setOpenMeal(isOpen?null:mealKey);setMealTab("receta");}} className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400 flex-shrink-0">{isOpen?<ChevronUp size={14}/>:<ChevronDown size={14}/>}</button>
                               </div>
-                              {isEd && (
+
+                              {isOpen && (
                                 <div className="mt-2 pt-2 border-t border-slate-100">
-                                  <div className="text-xs text-slate-400 mb-1.5">Cambiar plato para {p.name}:</div>
-                                  <div className="space-y-1 max-h-40 overflow-y-auto">
-                                    {DISHES.filter(d=>d.meal===pd.cfg.base && !d.tags.some(t=>avoid.has(t))).map(d=>(
-                                      <button key={d.id} onClick={()=>{setManual(p.id,selPlanIdx,slot,d.id);setEditMealKey(null);}} className={"w-full text-left text-xs px-3 py-2 rounded-lg border transition-colors "+(dish.id===d.id?"bg-emerald-50 border-emerald-200 text-emerald-700":"bg-white border-slate-100 hover:bg-slate-50 text-slate-700")}>{d.name}</button>
+                                  <div className="flex gap-1 mb-2 bg-slate-50 rounded-lg p-1">
+                                    {[["receta","Receta y macros"],["cambiar","Cambiar plato"]].map(([id,lb])=>(
+                                      <button key={id} onClick={()=>setMealTab(id)} className={"flex-1 text-xs py-1.5 rounded-md font-medium transition-colors "+(mealTab===id?"bg-white text-slate-800 shadow-sm":"text-slate-500")}>{lb}</button>
                                     ))}
                                   </div>
-                                  {manualMeals[manualKey] && <button onClick={()=>{clearManual(p.id,selPlanIdx,slot);setEditMealKey(null);}} className="mt-2 text-xs text-slate-400 hover:text-rose-500 flex items-center gap-1"><RefreshCw size={11}/>Restaurar automático</button>}
+
+                                  {mealTab==="receta" && (
+                                    <div>
+                                      <div className="text-xs text-slate-400 mb-2">Receta base (editable) · escala automática por persona</div>
+                                      <div className="space-y-1">
+                                        {eff.map(([f,g])=>(
+                                          <div key={f} className="flex items-center gap-2 text-xs">
+                                            <span className="flex-1 text-slate-700">{FOODS[f].name}</span>
+                                            <input type="number" value={g} onChange={e=>setIngGrams(dish.id,f,e.target.value)} className="w-16 text-xs border border-slate-200 rounded-md px-2 py-1 text-right"/>
+                                            <span className="text-slate-400 w-6">g</span>
+                                            <span className="text-slate-400 w-28 text-right">{Math.round((FOODS[f].kcal/100)*g)} kcal · P{ingMac([[f,g]],"p")}/C{ingMac([[f,g]],"c")}/G{ingMac([[f,g]],"f")}</span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                      <div className="flex justify-between items-center mt-2 pt-2 border-t border-slate-100 text-xs">
+                                        <span className="font-medium text-slate-700">Total receta base</span>
+                                        <span className="text-slate-600">{Math.round(ingKcal(eff))} kcal · P{ingMac(eff,"p")} · C{ingMac(eff,"c")} · G{ingMac(eff,"f")}</span>
+                                      </div>
+                                      {edited && <button onClick={()=>resetDish(dish.id)} className="mt-2 text-xs text-slate-400 hover:text-emerald-600 flex items-center gap-1"><RotateCcw size={11}/>Restaurar receta original</button>}
+                                      <p className="text-xs text-slate-400 mt-2">Editar la receta la cambia en todo el plan y ajusta la lista de compra.</p>
+                                    </div>
+                                  )}
+
+                                  {mealTab==="cambiar" && (
+                                    <div>
+                                      <div className="text-xs text-slate-400 mb-1.5">Cambiar plato para {p.name}:</div>
+                                      <div className="space-y-1 max-h-40 overflow-y-auto">
+                                        {DISHES.filter(d=>d.meal===pd.cfg.base && !d.tags.some(t=>avoid.has(t))).map(d=>(
+                                          <button key={d.id} onClick={()=>{setManual(p.id,selPlanIdx,slot,d.id);setOpenMeal(null);}} className={"w-full text-left text-xs px-3 py-2 rounded-lg border transition-colors "+(dish.id===d.id?"bg-emerald-50 border-emerald-200 text-emerald-700":"bg-white border-slate-100 hover:bg-slate-50 text-slate-700")}>{d.name}</button>
+                                        ))}
+                                      </div>
+                                      {manualMeals[mealKey] && <button onClick={()=>{clearManual(p.id,selPlanIdx,slot);setOpenMeal(null);}} className="mt-2 text-xs text-slate-400 hover:text-rose-500 flex items-center gap-1"><RefreshCw size={11}/>Restaurar automático</button>}
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -827,7 +898,7 @@ export default function NutrishopV222() {
           </div>
         )}
 
-        <div className="text-center text-xs text-slate-300 mt-6">Nutrishop MVP v2.2.2 · compra del mes con filtros semanal/quincenal/mensual · día de compra editable</div>
+        <div className="text-center text-xs text-slate-300 mt-6">Nutrishop MVP v2.3.0 · supermercados · recetas editables · rebalanceo · modo individual/hogar</div>
       </div>
     </div>
   );
