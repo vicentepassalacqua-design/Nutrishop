@@ -163,12 +163,26 @@ const OBJ       = { deficit:0.8, mantencion:1.0, volumen:1.1 };
 const OBJ_LABEL = { deficit:"Déficit", mantencion:"Mantención", volumen:"Volumen" };
 const PPK       = { deficit:2.2, mantencion:1.9, volumen:2.0 };
 const RESTR     = [
-  { id:"gluten",  label:"Sin gluten",  avoid:["gluten"]         },
-  { id:"lacteos", label:"Sin lácteos", avoid:["lacteo"]          },
-  { id:"huevo",   label:"Sin huevo",   avoid:["huevo"]           },
-  { id:"pescado", label:"Sin pescado", avoid:["pescado"]         },
-  { id:"veg",     label:"Vegetariano", avoid:["carne","pescado"] },
+  { id:"gluten",      label:"Sin gluten",       avoid:["gluten"]          },
+  { id:"lacteos",     label:"Sin lácteos",      avoid:["lacteo"]          },
+  { id:"huevo",       label:"Sin huevo",        avoid:["huevo"]           },
+  { id:"pescado",     label:"Sin pescado",      avoid:["pescado"]         },
+  { id:"mani",        label:"Sin maní",         avoid:["mani"]            },
+  { id:"frutosSecos", label:"Sin frutos secos", avoid:["frutosSecos"]     },
+  { id:"veg",         label:"Vegetariano",      avoid:["carne","pescado"] },
 ];
+// Conflictos derivados de los INGREDIENTES reales de cada plato (no de etiquetas manuales)
+const FLAG_FOODS = {
+  lacteo:      new Set(["leche","lecheSemi","yogurt","yogurtGr","quesillo","quesoGouda","mantequilla"]),
+  gluten:      new Set(["pan","panMarraq","pasta","barritaCer","granola"]),
+  huevo:       new Set(["huevo"]),
+  pescado:     new Set(["atun","sardina","salmon","camarones"]),
+  carne:       new Set(["pollo","muslo","carne","lomo","cerdo"]),
+  mani:        new Set(["mantecaM"]),
+  frutosSecos: new Set(["almendras","nueces"]),
+};
+const foodFlags    = f => { const o=[]; for(const k in FLAG_FOODS) if(FLAG_FOODS[k].has(f)) o.push(k); return o; };
+const dishConflicts = (dish, avoid) => dish.ing.some(([f]) => foodFlags(f).some(fl => avoid.has(fl)));
 const WD     = ["L","M","M","J","V","S","D"];
 const WD_FULL = ["Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo"];
 const MONTHS = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
@@ -181,6 +195,7 @@ const MARKETS      = ["lider","jumbo","tottus","unimarc"];
 const MARKET_LABEL = { lider:"Líder", jumbo:"Jumbo", tottus:"Tottus", unimarc:"Unimarc" };
 const MARKET_MULT  = { lider:0.93, jumbo:1.06, tottus:0.98, unimarc:1.03 };
 const marketPrice  = (food, market) => Math.round(food.buyPrice * MARKET_MULT[market] / 10) * 10;
+const MARKET_URL   = { lider:"https://www.lider.cl", jumbo:"https://www.jumbo.cl", tottus:"https://www.tottus.cl", unimarc:"https://www.unimarc.cl" };
 
 /* ════ FILTROS DE COMPRA ════ */
 const SCOPE_FACTOR = { semanal:7/30, quincenal:15/30, mensual:1 };
@@ -207,11 +222,12 @@ function targets(p) {
 }
 
 function dishForPerson(base, dayIdx, personIdx, slotOffset, avoid, tastes) {
-  let list = DISHES.filter(d => d.meal === base && !d.tags.some(t => avoid.has(t)));
+  let list = DISHES.filter(d => d.meal === base && !dishConflicts(d, avoid));
   if (list.length === 0) list = DISHES.filter(d => d.meal === base);
   const preferred = tastes && tastes.length > 0
     ? list.filter(d => d.tastes && d.tastes.some(t => tastes.includes(t))) : [];
-  const pool = preferred.length > 0 ? preferred : list;
+  // Preferencias SUAVES: los gustos aparecen más seguido, pero igual rota por toda la variedad
+  const pool = preferred.length > 0 ? preferred.concat(list) : list;
   return pool[(dayIdx + personIdx*3 + slotOffset) % pool.length];
 }
 
@@ -272,19 +288,24 @@ function buildPlan(household, eatOutPerWeek, manualMeals, outLogs, manualItems, 
     });
   }
 
-  // rebalanceo automático: restaura la kcal base de cada categoría repartiendo entre los productos presentes
+  // rebalanceo automático: restaura la kcal base de la categoría usando los productos NO fijados por el usuario
   const balanced = new Set();
   if (autoBalance) {
+    const pinned = new Set(Object.entries(manualItems||{}).filter(([k,v])=>typeof v==="number").map(([k])=>k));
     const byCat = {};
     Object.keys(adjusted).forEach(f => { if(!FOODS[f]) return; const c=FOODS[f].cat; (byCat[c]=byCat[c]||[]).push(f); });
     Object.entries(byCat).forEach(([c,foods]) => {
       const target = catBaseKcal[c];
       if (!target) return;
-      const cur = foods.reduce((s,f)=> s + (FOODS[f].kcal/100)*adjusted[f], 0);
-      if (cur <= 0) return;
-      const factor = target / cur;
-      if (Math.abs(factor-1) < 0.005) return; // sin cambios relevantes
-      foods.forEach(f => { adjusted[f] = adjusted[f]*factor; balanced.add(f); });
+      const free = foods.filter(f => !pinned.has(f));
+      if (free.length === 0) return;
+      const pinnedKcal = foods.filter(f=>pinned.has(f)).reduce((s,f)=> s + (FOODS[f].kcal/100)*adjusted[f], 0);
+      const freeKcal   = free.reduce((s,f)=> s + (FOODS[f].kcal/100)*adjusted[f], 0);
+      const targetFree = target - pinnedKcal;
+      if (freeKcal <= 0 || targetFree <= 0) return;
+      const factor = targetFree / freeKcal;
+      if (Math.abs(factor-1) < 0.005) return;
+      free.forEach(f => { adjusted[f] = adjusted[f]*factor; balanced.add(f); });
     });
   }
 
@@ -435,7 +456,7 @@ const DEFAULT_HH = [
   { id:1, name:"Benjamín", sex:"M", age:26, weight:78, height:178, activity:"moderado", objetivo:"volumen", restr:[], tastes:["pollo","avena","frutosSe"], meals:5 },
   { id:2, name:"Catalina", sex:"F", age:24, weight:60, height:165, activity:"ligero",   objetivo:"deficit", restr:[], tastes:["pescado","verduras","frutas"], meals:3 },
 ];
-function loadState() { try { const r=localStorage.getItem("nutrishop_v230"); if(r) return JSON.parse(r); } catch {} return null; }
+function loadState() { try { const r=localStorage.getItem("nutrishop_v300"); if(r) return JSON.parse(r); } catch {} return null; }
 
 export default function NutrishopV230() {
   const sv = loadState();
@@ -478,7 +499,7 @@ export default function NutrishopV230() {
   const scopedShopping = useMemo(()=>computeShopping(plan.adjustedGrams,market,SCOPE_FACTOR[scope],SCOPE_CATS[scope]),[plan,market,scope]);
 
   const saveAll = () => {
-    localStorage.setItem("nutrishop_v230", JSON.stringify({household,eatOut,budget,manualMeals,outLogs,manualItems,dishEdits,buyDay,market,autoBalance,homeMode}));
+    localStorage.setItem("nutrishop_v300", JSON.stringify({household,eatOut,budget,manualMeals,outLogs,manualItems,dishEdits,buyDay,market,autoBalance,homeMode}));
     setSavedOk(true); setTimeout(()=>setSavedOk(false),2000);
   };
   const updatePerson = np => setHousehold(h=>h.map(p=>p.id===np.id?np:p));
@@ -504,6 +525,8 @@ export default function NutrishopV230() {
 
   const over = full.total > budget;
   const pct  = Math.min(Math.round((full.total/budget)*100),100);
+  // Ahorro estimado vs. comprar sin plan (~25% por desperdicio, impulso y delivery) + comidas fuera
+  const nutriSavings = Math.round(full.total*0.25) + Math.round(plan.savings);
 
   // Calendario con fecha real
   const daysInMonth = new Date(calYear, calMonth+1, 0).getDate();
@@ -520,6 +543,7 @@ export default function NutrishopV230() {
   const selPlanIdx = planIdxFor(selDate);
   const selMeals = plan.calendar[selPlanIdx]?.meals || {};
   const slotsToday = SLOT_ORDER.filter(s=>selMeals[s]);
+  const selDayKcal = slotsToday.reduce((s,slot)=> outLogs[`${selPlanIdx}-${slot}`] ? s : s + Object.values(selMeals[slot].personDishes).reduce((a,pd)=>a+pd.kcal,0), 0);
   const nowMinutes = now.getHours()*60+now.getMinutes();
   const nextMealSlot = (isCurrentMonth && selDate===todayNum)
     ? slotsToday.find(s=>{ const [h,m]=SLOT_META[s].time.split(":").map(Number); return h*60+m > nowMinutes; })
@@ -563,12 +587,17 @@ export default function NutrishopV230() {
           </div>
         </div>
 
+        <div className="mb-4 px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-100 text-sm text-emerald-800 flex items-center gap-2">
+          <Sparkles size={15} className="text-emerald-600 flex-shrink-0"/>
+          <span>Come según tus metas, compra en el súper más barato y no botes comida.</span>
+        </div>
+
         {/* STATS */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
           <Stat icon={<Wallet size={13}/>} label="Costo del mes" value={clp(full.total)} sub={over?clp(full.total-budget)+" sobre":clp(budget-full.total)+" bajo presupuesto"} accent={over?"text-rose-600":"text-emerald-700"}/>
           <Stat icon={<Store size={13}/>} label="Supermercado" value={MARKET_LABEL[market]} sub="precios referenciales"/>
           <Stat icon={homeMode?<Users size={13}/>:<User size={13}/>} label={homeMode?"Personas":"Modo"} value={homeMode?activeHousehold.length:"Individual"} sub={plan.hKcal.toLocaleString("es-CL")+" kcal/día"}/>
-          <Stat icon={<TrendingDown size={13}/>} label="Ahorro nutricional" value={clp(Math.round(plan.savings))} sub="vs. canasta estándar" accent="text-emerald-700"/>
+          <Stat icon={<TrendingDown size={13}/>} label="Ahorro estimado" value={clp(nutriSavings)} sub="vs. comprar sin plan" accent="text-emerald-700"/>
         </div>
 
         {/* ══ HOGAR / PERFIL ══ */}
@@ -622,7 +651,10 @@ export default function NutrishopV230() {
           <div className="bg-white rounded-2xl border border-slate-200 p-5">
             <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
               <div>
-                <div className="font-semibold text-lg capitalize">Compra de {MONTHS[calMonth]} {calYear}</div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="font-semibold text-lg capitalize">Compra de {MONTHS[calMonth]} {calYear}</div>
+                  <span className="text-xs px-2 py-0.5 rounded-full bg-violet-50 text-violet-600 font-medium">✦ Plan generado por IA</span>
+                </div>
                 <div className="text-xs text-slate-400">Hoy es {todayNum} de {MONTHS[today.getMonth()]} · próxima compra {SCOPE_LABEL[scope].toLowerCase()} el {WD_FULL[buyDay].toLowerCase()}</div>
               </div>
               <button onClick={()=>setShowPerish(!showPerish)} className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600"><RefreshCw size={12}/>{showPerish?"Ocultar":"Cuándo comprar"}</button>
@@ -661,8 +693,8 @@ export default function NutrishopV230() {
               <div className="flex items-center gap-2">
                 <Scale size={15} className="text-slate-500"/>
                 <div>
-                  <div className="text-xs font-medium text-slate-700">Rebalanceo automático</div>
-                  <div className="text-xs text-slate-400">Al quitar o agregar, ajusta el resto de la categoría para mantener tus macros</div>
+                  <div className="text-xs font-medium text-slate-700">✦ Rebalanceo por IA</div>
+                  <div className="text-xs text-slate-400">Al quitar o agregar, la IA ajusta el resto de la categoría para mantener tus macros</div>
                 </div>
               </div>
               <button onClick={()=>setAutoBalance(!autoBalance)} className={"w-11 h-6 rounded-full flex items-center px-0.5 transition-colors flex-shrink-0 "+(autoBalance?"bg-emerald-500 justify-end":"bg-slate-300 justify-start")}>
@@ -705,29 +737,23 @@ export default function NutrishopV230() {
                 )}
                 {cat.items.map(it=>{
                   const pc = PERISH_COLOR[it.perishCat];
-                  const isEditing = editQtyKey===it.key;
                   const isManual = manualItems[it.key]!==undefined && manualItems[it.key]!==null;
                   const isBalanced = plan.balanced.has(it.key);
+                  const step = FOODS[it.key].buyGrams;
                   return (
                     <div key={it.key} className={"rounded-lg px-2 py-1.5 mb-1 "+(isManual?"bg-amber-50":isBalanced?"bg-sky-50":"")}>
-                      <div className="flex gap-2 items-center text-sm">
+                      <div className="flex gap-1.5 items-center text-sm">
                         {showPerish && <div className={"w-2 h-2 rounded-full flex-shrink-0 "+pc.dot}/>}
-                        <span className="flex-1">{it.name}
+                        <span className="flex-1 truncate">{it.name}
                           {isManual&&<span className="ml-1 text-xs text-amber-500">✎</span>}
-                          {isBalanced&&!isManual&&<span className="ml-1 text-xs text-sky-500" title="Ajustado por rebalanceo">⇄</span>}
+                          {isBalanced&&!isManual&&<span className="ml-1 text-xs text-sky-500" title="Ajustado por la IA">⇄</span>}
                         </span>
-                        <span className="text-slate-400 text-xs">{it.qty}</span>
+                        <button onClick={()=>setItemGrams(it.key, Math.max(0, it.rawGrams - step))} className="w-6 h-6 rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 flex items-center justify-center flex-shrink-0 leading-none">−</button>
+                        <span className="text-slate-500 text-xs w-14 text-center">{it.qty}</span>
+                        <button onClick={()=>setItemGrams(it.key, it.rawGrams + step)} className="w-6 h-6 rounded-md border border-slate-200 text-slate-500 hover:bg-slate-100 flex items-center justify-center flex-shrink-0 leading-none">+</button>
                         <span className="tabular-nums text-right text-xs w-16">{clp(it.cost)}</span>
-                        <button onClick={()=>setEditQtyKey(isEditing?null:it.key)} className="p-1 rounded text-slate-400 hover:text-slate-600 hover:bg-slate-100">{isEditing?<ChevronUp size={13}/>:<Pencil size={13}/>}</button>
-                        <button onClick={()=>removeItem(it.key)} className="p-1 rounded text-slate-400 hover:text-rose-500 hover:bg-rose-50"><Trash2 size={13}/></button>
+                        <button onClick={()=>removeItem(it.key)} className="p-1 rounded text-slate-400 hover:text-rose-500 hover:bg-rose-50 flex-shrink-0"><Trash2 size={13}/></button>
                       </div>
-                      {isEditing && (
-                        <div className="mt-2 px-1 pb-1 flex gap-2 items-center flex-wrap">
-                          <input type="number" defaultValue={Math.round(it.rawGrams)} onBlur={e=>{setItemGrams(it.key,e.target.value);setEditQtyKey(null);}} className="text-sm border border-slate-200 rounded-lg px-3 py-1.5 w-28"/>
-                          <span className="text-xs text-slate-400">g/mes (base)</span>
-                          {isManual && <button onClick={()=>{resetItem(it.key);setEditQtyKey(null);}} className="text-xs text-slate-400 hover:text-emerald-600 flex items-center gap-1"><RefreshCw size={11}/>Restaurar</button>}
-                        </div>
-                      )}
                     </div>
                   );
                 })}
@@ -737,6 +763,9 @@ export default function NutrishopV230() {
             <div className="flex justify-between items-center mt-4 pt-3 border-t border-slate-200">
               <span className="font-medium">Total compra {SCOPE_LABEL[scope].toLowerCase()}</span><span className="text-lg font-semibold">{clp(scopedShopping.total)}</span>
             </div>
+            <button onClick={()=>window.open(MARKET_URL[market],"_blank")} className="w-full mt-3 flex items-center justify-center gap-2 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 transition-colors">
+              <Store size={15}/>Comprar en {MARKET_LABEL[market]} →
+            </button>
             {scope==="mensual" ? (
               <div className="mt-3">
                 <div className="flex justify-between text-xs text-slate-400 mb-1"><span>Presupuesto {clp(budget)}</span><span>{pct}%</span></div>
@@ -772,6 +801,9 @@ export default function NutrishopV230() {
                 const isSel = dnum===selDate;
                 const buyType = buyTypeForDay(dnum);
                 const fuera = Object.keys(outLogs).some(k=>k.startsWith(`${planIdxFor(dnum)}-`)&&outLogs[k]);
+                const pIdx = planIdxFor(dnum);
+                const dMeals = plan.calendar[pIdx]?.meals||{};
+                let dKcal=0; SLOT_ORDER.forEach(s=>{ if(!dMeals[s]||outLogs[`${pIdx}-${s}`]) return; Object.values(dMeals[s].personDishes).forEach(pd=>dKcal+=pd.kcal); });
                 return (
                   <button key={dnum} onClick={()=>setSelDate(dnum)} style={{minHeight:"3.4rem"}}
                     className={"rounded-lg p-1 flex flex-col items-start justify-between text-left border transition-colors "+(isSel?"border-emerald-500 bg-emerald-50":isToday?"border-sky-300 bg-sky-50":"border-transparent bg-slate-50 hover:bg-slate-100")}>
@@ -779,7 +811,7 @@ export default function NutrishopV230() {
                       <span className={"text-xs font-medium "+(isToday?"text-sky-600":"text-slate-700")}>{dnum}</span>
                       {buyType && <ShoppingCart size={11} className={PERISH_COLOR[buyType].text}/>}
                     </div>
-                    {fuera ? <span className="text-xs text-rose-400">fuera</span> : <span className="text-xs text-slate-400">{Math.round(plan.hKcal/100)/10}k</span>}
+                    <span className={"text-xs "+(fuera?"text-rose-400":"text-slate-400")}>{(dKcal/1000).toFixed(1)}k</span>
                   </button>
                 );
               })}
@@ -794,7 +826,10 @@ export default function NutrishopV230() {
 
             <div className="mt-5 pt-4 border-t border-slate-100">
               <div className="flex items-center justify-between mb-3">
-                <div className="font-medium capitalize">{selDate} de {MONTHS[calMonth]}</div>
+                <div>
+                  <div className="font-medium capitalize">{selDate} de {MONTHS[calMonth]}</div>
+                  <div className="text-xs text-slate-400">{selDayKcal.toLocaleString("es-CL")} kcal planificadas{homeMode?" (hogar)":""}</div>
+                </div>
                 {buyTypeForDay(selDate) && <span className={"flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-slate-50 "+PERISH_COLOR[buyTypeForDay(selDate)].text}><ShoppingCart size={12}/>Día de compra {buyTypeForDay(selDate)}</span>}
               </div>
 
@@ -816,7 +851,7 @@ export default function NutrishopV230() {
                         </button>
                       </div>
                       {isOut ? (
-                        <div className="text-xs text-rose-500 py-1">Comida fuera · no se descuentan ingredientes</div>
+                        <div className="flex items-center gap-1.5 text-xs text-emerald-600 py-1"><Check size={12}/>Ingredientes descontados de tu lista · no botas comida</div>
                       ) : (
                         activeHousehold.filter(p=>slotData.personDishes[p.id]).map(p=>{
                           const avoid=new Set(); p.restr.forEach(r=>{const def=RESTR.find(x=>x.id===r);if(def)def.avoid.forEach(a=>avoid.add(a));});
@@ -877,7 +912,7 @@ export default function NutrishopV230() {
                                     <div>
                                       <div className="text-xs text-slate-400 mb-1.5">Cambiar plato para {p.name}:</div>
                                       <div className="space-y-1 max-h-40 overflow-y-auto">
-                                        {DISHES.filter(d=>d.meal===pd.cfg.base && !d.tags.some(t=>avoid.has(t))).map(d=>(
+                                        {DISHES.filter(d=>d.meal===pd.cfg.base && !dishConflicts(d,avoid)).map(d=>(
                                           <button key={d.id} onClick={()=>{setManual(p.id,selPlanIdx,slot,d.id);setOpenMeal(null);}} className={"w-full text-left text-xs px-3 py-2 rounded-lg border transition-colors "+(dish.id===d.id?"bg-emerald-50 border-emerald-200 text-emerald-700":"bg-white border-slate-100 hover:bg-slate-50 text-slate-700")}>{d.name}</button>
                                         ))}
                                       </div>
@@ -898,7 +933,7 @@ export default function NutrishopV230() {
           </div>
         )}
 
-        <div className="text-center text-xs text-slate-300 mt-6">Nutrishop MVP v2.3.0 · supermercados · recetas editables · rebalanceo · modo individual/hogar</div>
+        <div className="text-center text-xs text-slate-300 mt-6">Nutrishop MVP v3.0 · restricciones por ingrediente · plan por IA · comprar en cadena · ajuste de lista al salir</div>
       </div>
     </div>
   );
